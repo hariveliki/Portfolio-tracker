@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -210,7 +210,7 @@ def fetch_yf_series(ticker: str, start_date: date, yahoo_symbol: str | None = No
     hist = yf.download(
         yahoo_symbol or ticker,
         start=start_date.isoformat(),
-        end=date.today().isoformat(),
+        end=(date.today() + timedelta(days=1)).isoformat(),  # end is exclusive
         progress=False,
         auto_adjust=True,
     )

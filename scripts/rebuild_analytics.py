@@ -246,24 +246,20 @@ def convert_to_base(trades: pd.DataFrame, market: pd.DataFrame, base: str) -> No
     trades["Signed_Cash"] = -trades["Signed_Shares"] * trades["Price"] - trades["Commission"]
 
 
+def _as_of(running: pd.Series, dates: list[date]) -> pd.Series:
+    """A running total on each date. A trade on a day without prices (weekend, holiday) counts from
+    the next trading date, so Daily_Units and Daily_Cash agree with Positions."""
+    return running.reindex(sorted(set(running.index) | set(dates))).ffill().fillna(0).reindex(dates)
+
+
 def compute_daily_units(trades: pd.DataFrame, trading_dates: list[date]) -> pd.DataFrame:
     if trades.empty or not trading_dates:
         return pd.DataFrame(columns=["Date", "Ticker", "Units"])
 
-    trade_events = trades.groupby(["Date", "Ticker"])["Signed_Shares"].sum().reset_index()
-    tickers = sorted(trade_events["Ticker"].unique())
-    first_td = trading_dates[0]
-
     results: list[dict] = []
-    for ticker in tickers:
-        t_events = trade_events[trade_events["Ticker"] == ticker].set_index("Date")["Signed_Shares"]
-        cumulative = float(t_events[t_events.index < first_td].sum())
-        for d in trading_dates:
-            if d in t_events.index:
-                cumulative += t_events[d]
-            if cumulative != 0:
-                results.append({"Date": d, "Ticker": ticker, "Units": cumulative})
-
+    for ticker, t in trades.groupby("Ticker"):
+        units = _as_of(t.groupby("Date")["Signed_Shares"].sum().cumsum(), trading_dates)
+        results += [{"Date": d, "Ticker": ticker, "Units": float(u)} for d, u in units.items() if u != 0]
     return pd.DataFrame(results)
 
 
@@ -271,18 +267,9 @@ def compute_daily_cash(trades: pd.DataFrame, trading_dates: list[date], start_ca
     if not trading_dates:
         return pd.DataFrame(columns=["Date", "Cash_Balance"])
 
-    cash_events = trades.groupby("Date")["Signed_Cash"].sum() if not trades.empty else pd.Series(dtype=float)
-
-    balance = start_capital
-    if not cash_events.empty:
-        balance += float(cash_events[cash_events.index < trading_dates[0]].sum())
-
-    rows: list[dict] = []
-    for d in trading_dates:
-        if d in cash_events.index:
-            balance += cash_events[d]
-        rows.append({"Date": d, "Cash_Balance": balance})
-    return pd.DataFrame(rows)
+    spent = trades.groupby("Date")["Signed_Cash"].sum().cumsum() if not trades.empty else pd.Series(dtype=float)
+    balance = start_capital + _as_of(spent, trading_dates)
+    return pd.DataFrame({"Date": trading_dates, "Cash_Balance": balance.to_numpy()})
 
 
 def compute_positions(trades: pd.DataFrame, market: pd.DataFrame,
@@ -498,8 +485,8 @@ def compute_contribution(trades: pd.DataFrame, market: pd.DataFrame, daily_units
     close = _filled_closes(market, trading_dates).reindex(columns=sorted(daily_units["Ticker"].unique())).fillna(0)
     units = daily_units.pivot_table(index="Date", columns="Ticker", values="Units", fill_value=0)
     names = dict(zip(reference["Ticker"], reference["Name"])) if not reference.empty else {}
-    # Like Daily_Cash, only trades on trading days after the first one move the NAV.
-    later = trades[(trades["Date"] > first) & (trades["Date"] <= last) & trades["Date"].isin(trading_dates)]
+    # Like Daily_Cash, only trades after the first trading date move the NAV.
+    later = trades[(trades["Date"] > first) & (trades["Date"] <= last)]
     net_trades = later.groupby("Ticker")["Signed_Cash"].sum()
 
     rows = []
@@ -789,7 +776,7 @@ def compute_total_commissions(trades: pd.DataFrame, eq_curve: pd.DataFrame) -> f
         return 0.0
     trading_dates = sorted(eq_curve["Date"])
     first, last = trading_dates[0], trading_dates[-1]
-    later = trades[(trades["Date"] > first) & (trades["Date"] <= last) & trades["Date"].isin(trading_dates)]
+    later = trades[(trades["Date"] > first) & (trades["Date"] <= last)]
     return float(later["Commission"].sum())
 
 
@@ -844,7 +831,7 @@ def _write_dashboard(wb, eq_curve: pd.DataFrame, positions: pd.DataFrame,
             f"=IFERROR(((1+{total_ret})^(252/COUNT({ret}))-1)/ABS(MIN(Equity_Curve!$H:$H)),0)",
             "0.00",
         ),
-        ("VaR (95% Daily)", "=IFERROR(PERCENTILE(Equity_Curve!$E:$E,0.05),0)", "0.00%"),
+        ("VaR (95% Daily)", f"=IFERROR(PERCENTILE({ret},0.05),0)", "0.00%"),
         ('# Positions', '=COUNTIF(Positions!$E:$E,">0")', "0"),
         # Text headers and the "" of an empty table add nothing to the SUMIF.
         ("Non-Base Currency", '=SUMIF(Currency_Exposure!$A:$A,"<>"&BaseCcy,Currency_Exposure!$C:$C)', "0.00%"),
