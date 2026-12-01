@@ -14,9 +14,12 @@ import pandas as pd
 import yaml
 import yfinance as yf
 from openpyxl import load_workbook
-from openpyxl.chart import BarChart, LineChart, PieChart, Reference as ChartRef
-from openpyxl.chart.label import DataLabelList
+from openpyxl.chart import BarChart, LineChart, Reference as ChartRef, Series
+from openpyxl.chart.axis import ChartLines, DateAxis
+from openpyxl.chart.label import DataLabel, DataLabelList
 from openpyxl.chart.series import DataPoint
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.drawing.line import LineProperties
 from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, FormulaRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter, range_boundaries
@@ -36,7 +39,15 @@ KPI_VALUE_FONT = Font(name="Segoe UI", size=11)
 TITLE_FONT = Font(name="Segoe UI", bold=True, size=14, color="1C2541")
 
 SIGNED_PCT = "+0.00%;-0.00%;0.00%"
-NAV_CHART_HEIGHT_CM = 12
+# Plot palette: ColorBrewer RdBu ends plus greys, safe for red-green colour blindness (Wilke ch. 19).
+# Blue and red mean positive and negative everywhere; the portfolio line is the same blue.
+PORTFOLIO_COLOR = "2166AC"
+POS_COLOR = "2166AC"
+NEG_COLOR = "B2182B"
+MID_COLOR = "F7F7F7"        # zero in diverging colour scales
+CONTEXT_COLOR = "969696"    # the benchmark, and bars whose sign is shown by direction only
+GRID_COLOR = "D9D9D9"
+RETURN_CHART_HEIGHT_CM = 12
 ROW_HEIGHT_CM = 0.53  # default Excel row height (15 pt)
 
 TABLE_STYLE = TableStyleInfo(
@@ -326,6 +337,9 @@ def compute_positions(trades: pd.DataFrame, market: pd.DataFrame,
             "Last_Price": last_price,
             "Day_Change_Pct": day_changes.get(ticker, 0),
         })
+    # Largest holding first (Wilke ch. 6: sort bars by value). The Positions sheet, Rebalancing
+    # and the allocation chart all follow this order; everything else looks rows up by ticker.
+    rows.sort(key=lambda r: -r["Units"] * r["Last_Price"])
     return pd.DataFrame(rows)
 
 
@@ -784,6 +798,8 @@ def _write_dashboard(wb, eq_curve: pd.DataFrame, positions: pd.DataFrame,
                      bench_ticker: str, drift_rows: int) -> None:
     ws = wb["Dashboard"]
     _clear_sheet(ws, max_col_override=30)
+    ws.delete_rows(1, ws.max_row)  # also drops cell styles left by an older layout
+    ws.column_dimensions.clear()
     ws._charts.clear()
 
     ws.sheet_view.showGridLines = False
@@ -866,25 +882,23 @@ def _write_dashboard(wb, eq_curve: pd.DataFrame, positions: pd.DataFrame,
         ws.conditional_formatting.add(cell.coordinate, CellIsRule(operator="greaterThan", formula=["0"], font=GREEN_FONT))
         ws.conditional_formatting.add(cell.coordinate, CellIsRule(operator="lessThan", formula=["0"], font=RED_FONT))
 
-    matrix_last_row = _write_correlation_matrix(ws, market, positions, start_col=5, start_row=4)
-    nav_row = max(4 + len(kpis) - 1, matrix_last_row) + 2
-    pie_row = nav_row + _rows_for(NAV_CHART_HEIGHT_CM) + 1
-    _write_nav_chart(wb, ws, eq_curve, nav_row)
-    _write_allocation_chart(wb, ws, positions, pie_row)
-    # Pie is 14 cm high. Start in column E: B-D are too narrow/wide for a month grid.
-    monthly_row = pie_row + _rows_for(14) + 1
+    matrix_last_row = _write_correlation_matrix(ws, market, start_col=5, start_row=4)
+    # No separate NAV chart: its line is the portfolio's cumulative return, rescaled.
+    return_row = max(4 + len(kpis) - 1, matrix_last_row) + 2
+    _write_return_chart(wb, ws, eq_curve, bench_ticker, anchor_row=return_row)
+    allocation_row = return_row + _rows_for(RETURN_CHART_HEIGHT_CM) + 1
+    _write_allocation_chart(wb, ws, positions, allocation_row)
+    # Start in column E: B-D are too narrow/wide for a month grid.
+    monthly_row = allocation_row + _rows_for(_hbar_height(len(positions))) + 1
     _write_monthly_returns(ws, eq_curve, start_col=5, start_row=monthly_row)
     # The grid takes a title row, a header row and one row per year; leave one blank row below it.
     years = len(compute_monthly_returns(eq_curve)) if not eq_curve.empty else 0
     contribution_row = monthly_row + 2 + years + 1
     _write_contribution_chart(wb, ws, contribution, anchor_row=contribution_row)
-    # Same height as the contribution chart (max(8, 1 + 0.8 * n) cm), if it was drawn.
-    contribution_rows = _rows_for(max(8, 1 + 0.8 * len(contribution))) if not contribution.empty else 0
-    benchmark_row = contribution_row + contribution_rows + 1
-    _write_benchmark_chart(wb, ws, eq_curve, anchor_row=benchmark_row)
-    # Benchmark chart is 10 cm high; the drift chart (only drawn when targets exist) goes below it.
+    contribution_rows = _rows_for(_hbar_height(len(contribution))) if not contribution.empty else 0
+    # The drift chart is only drawn when targets exist.
     if drift_rows:
-        _write_drift_chart(wb, ws, drift_rows, anchor_row=benchmark_row + _rows_for(10) + 1)
+        _write_drift_chart(wb, ws, drift_rows, anchor_row=contribution_row + contribution_rows + 1)
 
 
 def compute_monthly_returns(eq_curve: pd.DataFrame) -> pd.DataFrame:
@@ -903,46 +917,56 @@ def _write_monthly_returns(ws, eq_curve: pd.DataFrame, start_col: int, start_row
     if eq_curve.empty:
         return
     grid = compute_monthly_returns(eq_curve)
+    last_date = pd.to_datetime(eq_curve["Date"]).max()
 
     ws.cell(row=start_row, column=start_col, value="Monthly Returns").font = KPI_LABEL_FONT
-    ws.cell(row=start_row, column=start_col + 2, value="Year = compounded monthly returns")
+    note = f"Year: months compounded, own colour scale. Data through {last_date.day} {last_date:%b %Y}."
+    ws.cell(row=start_row, column=start_col + 2, value=note).font = Font(name="Segoe UI", size=10, color="595959")
 
-    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Year"]
-    for ci, m in enumerate(months):
-        cell = ws.cell(row=start_row + 1, column=start_col + 1 + ci, value=m)
+    # Columns: year label | Jan..Dec | narrow blank spacer | Year. The spacer sets the Year column apart.
+    first_row, last_row = start_row + 2, start_row + 1 + len(grid)
+    year_col = start_col + 14
+    spacer = get_column_letter(start_col + 13)
+    headers = {start_col + 1 + i: m for i, m in enumerate(
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])}
+    headers[year_col] = "Year"
+    for col, label in headers.items():
+        cell = ws.cell(row=start_row + 1, column=col, value=label)
         cell.font = HEADER_FONT
         cell.fill = HEADER_FILL
         cell.alignment = Alignment(horizontal="center")
 
     for ri, (year, row) in enumerate(grid.iterrows()):
-        ws.cell(row=start_row + 2 + ri, column=start_col, value=int(year)).font = Font(name="Segoe UI", bold=True, size=10)
-        for ci, val in enumerate(row):
+        ws.cell(row=first_row + ri, column=start_col, value=int(year)).font = Font(name="Segoe UI", bold=True, size=10)
+        for col, val in zip(list(headers), row):
             if pd.notna(val):
-                cell = ws.cell(row=start_row + 2 + ri, column=start_col + 1 + ci, value=float(val))
+                cell = ws.cell(row=first_row + ri, column=col, value=float(val))
                 cell.number_format = "0.0%"
 
-    rng = (f"{get_column_letter(start_col + 1)}{start_row + 2}:"
-           f"{get_column_letter(start_col + 13)}{start_row + 1 + len(grid)}")
-    # Monthly returns are small, so the scale saturates at +-10%, not the +-1 of correlations.
-    ws.conditional_formatting.add(
-        rng,
-        ColorScaleRule(
-            start_type="num", start_value=-0.1, start_color="B81D13",
-            mid_type="num", mid_value=0, mid_color="FFFFFF",
-            end_type="num", end_value=0.1, end_color="007A33",
-        ),
-    )
-
-    for ci in range(start_col + 1, start_col + 14):
-        ws.column_dimensions[get_column_letter(ci)].width = max(
-            ws.column_dimensions[get_column_letter(ci)].width or 0, 9,
+    # Fixed scales, symmetric around 0, so a colour means the same on every rebuild.
+    # Months saturate at +-6 %; years at +-20 % (about sqrt(12) times the monthly range).
+    def diverging(limit: float) -> ColorScaleRule:
+        return ColorScaleRule(
+            start_type="num", start_value=-limit, start_color=NEG_COLOR,
+            mid_type="num", mid_value=0, mid_color=MID_COLOR,
+            end_type="num", end_value=limit, end_color=POS_COLOR,
         )
+    ws.conditional_formatting.add(
+        f"{get_column_letter(start_col + 1)}{first_row}:{get_column_letter(start_col + 12)}{last_row}", diverging(0.06))
+    year_letter = get_column_letter(year_col)
+    ws.conditional_formatting.add(f"{year_letter}{first_row}:{year_letter}{last_row}", diverging(0.20))
+
+    for col in headers:
+        letter = get_column_letter(col)
+        ws.column_dimensions[letter].width = max(ws.column_dimensions[letter].width or 0, 9)
+    ws.column_dimensions[spacer].width = 2
 
 
-def _write_correlation_matrix(ws, market: pd.DataFrame, positions: pd.DataFrame,
+def _write_correlation_matrix(ws, market: pd.DataFrame,
                               start_col: int, start_row: int) -> int:
     """Write the matrix and return the last row it occupies."""
     ws.cell(row=start_row - 1, column=start_col, value="Correlation Matrix").font = KPI_LABEL_FONT
+    ws.cell(row=start_row - 1, column=start_col + 2, value="Daily returns")
 
     if market.empty:
         return start_row - 1
@@ -956,96 +980,95 @@ def _write_correlation_matrix(ws, market: pd.DataFrame, positions: pd.DataFrame,
         return start_row - 1
 
     corr = returns.corr()
-    tickers = list(corr.columns)
-    names = dict(zip(positions["Ticker"], positions["Company"])) if not positions.empty else {}
+    n = len(corr)
+    # Order by mean correlation with the others: the diversifiers end up in the bottom rows.
+    tickers = list(((corr.sum() - 1) / (n - 1)).sort_values(ascending=False, kind="stable").index)
+    corr = corr.loc[tickers, tickers]
+    # Lower triangle only: the upper one repeats it and the diagonal is always 1.
+    rows, cols = tickers[1:], tickers[:-1]
 
-    for ci, t in enumerate(tickers):
+    for ci, t in enumerate(cols):
         cell = ws.cell(row=start_row, column=start_col + 1 + ci, value=t)
         cell.font = HEADER_FONT
         cell.fill = HEADER_FILL
         cell.alignment = Alignment(horizontal="center")
 
-    for ri, t_row in enumerate(tickers):
-        label_cell = ws.cell(row=start_row + 1 + ri, column=start_col, value=f"{t_row}  {names[t_row]}" if names.get(t_row, t_row) != t_row else t_row)
-        label_cell.font = Font(name="Segoe UI", bold=True, size=10)
-        for ci, t_col in enumerate(tickers):
-            val = corr.loc[t_row, t_col]
-            cell = ws.cell(row=start_row + 1 + ri, column=start_col + 1 + ci, value=round(float(val), 2))
+    for ri, t_row in enumerate(rows):
+        ws.cell(row=start_row + 1 + ri, column=start_col, value=t_row).font = Font(name="Segoe UI", bold=True, size=10)
+        for ci, t_col in enumerate(cols[:ri + 1]):
+            cell = ws.cell(row=start_row + 1 + ri, column=start_col + 1 + ci,
+                           value=round(float(corr.loc[t_row, t_col]), 2))
             cell.number_format = "0.00"
+            cell.alignment = Alignment(horizontal="center")
 
-    data_start = f"{get_column_letter(start_col + 1)}{start_row + 1}"
-    data_end = f"{get_column_letter(start_col + len(tickers))}{start_row + len(tickers)}"
-    rng = f"{data_start}:{data_end}"
+    rng = (f"{get_column_letter(start_col + 1)}{start_row + 1}:"
+           f"{get_column_letter(start_col + len(cols))}{start_row + len(rows)}")
     ws.conditional_formatting.add(
         rng,
         ColorScaleRule(
-            start_type="num", start_value=-1, start_color="B81D13",
-            mid_type="num", mid_value=0, mid_color="FFFFFF",
-            end_type="num", end_value=1, end_color="007A33",
+            start_type="num", start_value=-1, start_color=NEG_COLOR,
+            mid_type="num", mid_value=0, mid_color=MID_COLOR,
+            end_type="num", end_value=1, end_color=POS_COLOR,
         ),
     )
 
-    ws.column_dimensions[get_column_letter(start_col)].width = max(
-        [len(str(ws.cell(row=start_row + 1 + i, column=start_col).value)) for i in range(len(tickers))]
-    ) + 2
-
-    for ci in range(start_col + 1, start_col + len(tickers) + 1):
+    ws.column_dimensions[get_column_letter(start_col)].width = max(len(t) for t in rows) + 3
+    for ci in range(start_col + 1, start_col + len(cols) + 1):
         ws.column_dimensions[get_column_letter(ci)].width = max(
-            ws.column_dimensions[get_column_letter(ci)].width or 0, 10,
+            ws.column_dimensions[get_column_letter(ci)].width or 0, 9,
         )
-    return start_row + len(tickers)
+    return start_row + len(rows)
 
 
-def _write_nav_chart(wb, ws, eq_curve: pd.DataFrame, anchor_row: int) -> None:
-    if eq_curve.empty:
-        return
+def _hbar_height(num_rows: int) -> float:
+    return max(8, 1 + 0.8 * num_rows)
 
-    eq_ws = wb["Equity_Curve"]
-    num_rows = len(eq_curve)
 
-    chart = LineChart()
-    chart.title = "Portfolio NAV"
+def _hbar_chart(title: str, num_rows: int) -> BarChart:
+    """Horizontal bars, first row on top, each bar labelled with its value instead of a value axis."""
+    chart = BarChart()
+    chart.type = "bar"
+    chart.title = title
     chart.style = 10
-    chart.y_axis.title = "NAV ($)"
-    chart.x_axis.title = "Date"
-    chart.width = 32
-    chart.height = NAV_CHART_HEIGHT_CM
-    chart.y_axis.numFmt = "#,##0"
-
-    data_ref = ChartRef(eq_ws, min_col=4, min_row=1, max_row=num_rows + 1)
-    cats_ref = ChartRef(eq_ws, min_col=1, min_row=2, max_row=num_rows + 1)
-    chart.add_data(data_ref, titles_from_data=True)
-    chart.set_categories(cats_ref)
+    chart.width = 18
+    chart.height = _hbar_height(num_rows)
     chart.legend = None
+    chart.varyColors = False
+    chart.gapWidth = 60
+    chart.x_axis.scaling.orientation = "maxMin"  # first row on top
+    chart.x_axis.delete = False
+    chart.x_axis.tickLblPos = "low"  # tickers stay left of the bars when values go negative
+    chart.y_axis.delete = True  # the labels carry the values (Wilke ch. 6, 23)
+    chart.y_axis.majorGridlines = None
+    return chart
 
+
+def _bar_series(chart: BarChart, values, tickers, color: str, num_fmt: str | None = None):
+    chart.add_data(values, titles_from_data=True)
+    chart.set_categories(tickers)
     series = chart.series[0]
-    series.graphicalProperties.line.width = 22000
-
-    ws.add_chart(chart, f"B{anchor_row}")
+    series.graphicalProperties.solidFill = color
+    series.graphicalProperties.line.noFill = True
+    # Every flag set: LibreOffice treats an unset flag as on.
+    series.dLbls = DataLabelList(showVal=True, dLblPos="outEnd", numFmt=num_fmt, showSerName=False,
+                                 showCatName=False, showLegendKey=False, showPercent=False,
+                                 showBubbleSize=False, showLeaderLines=False)
+    return series
 
 
 def _write_allocation_chart(wb, ws, positions: pd.DataFrame, anchor_row: int) -> None:
     if positions.empty:
         return
 
-    pos_ws = wb["Positions"]
-    num_rows = len(positions)
-
-    chart = PieChart()
-    chart.title = "Portfolio Allocation"
-    chart.style = 10
-    chart.width = 18
-    chart.height = 14
-
-    data_ref = ChartRef(pos_ws, min_col=10, min_row=1, max_row=num_rows + 1)
-    cats_ref = ChartRef(pos_ws, min_col=2, min_row=2, max_row=num_rows + 1)
-    chart.add_data(data_ref, titles_from_data=True)
-    chart.set_categories(cats_ref)
-
-    chart.dataLabels = DataLabelList()
-    chart.dataLabels.showPercent = True
-    chart.dataLabels.showVal = False
-
+    # Sorted bars, not a pie: 9 shares of very different size compare better by length (Wilke ch. 10).
+    # Positions is sorted largest first, so the plain range is already in order.
+    p_ws = wb["Positions"]
+    n = len(positions)
+    chart = _hbar_chart("Portfolio Allocation (excl. cash)", n)
+    chart.y_axis.scaling.min = 0
+    # M = Weight, the share the pie showed; A = Ticker.
+    _bar_series(chart, ChartRef(p_ws, min_col=13, min_row=1, max_row=n + 1),
+                ChartRef(p_ws, min_col=1, min_row=2, max_row=n + 1), PORTFOLIO_COLOR)
     ws.add_chart(chart, f"B{anchor_row}")
 
 
@@ -1053,67 +1076,73 @@ def _write_contribution_chart(wb, ws, contribution: pd.DataFrame, anchor_row: in
     if contribution.empty:
         return
 
-    num_rows = len(contribution)
-    chart = BarChart()
-    chart.type = "bar"
-    chart.title = "Contribution to Return"
-    chart.style = 10
-    chart.width = 18
-    chart.height = max(8, 1 + 0.8 * num_rows)
-    chart.legend = None
-    chart.y_axis.numFmt = "0.0%"
-    # Horizontal bars list the first category at the bottom; flip so the top contributor leads.
-    chart.x_axis.scaling.orientation = "maxMin"
-    chart.x_axis.delete = False
-    chart.x_axis.tickLblPos = "low"  # keep ticker labels off the bars when values go negative
-    chart.y_axis.delete = False
-
     c_ws = wb["Contribution"]
-    chart.add_data(ChartRef(c_ws, min_col=7, min_row=1, max_row=num_rows + 1), titles_from_data=True)
-    chart.set_categories(ChartRef(c_ws, min_col=1, min_row=2, max_row=num_rows + 1))
+    n = len(contribution)
+    chart = _hbar_chart("Contribution to Return", n)
+    # G = Contribution, A = Ticker.
+    series = _bar_series(chart, ChartRef(c_ws, min_col=7, min_row=1, max_row=n + 1),
+                         ChartRef(c_ws, min_col=1, min_row=2, max_row=n + 1), POS_COLOR)
+    series.invertIfNegative = False
+    # The sheet holds formulas of build-time data, so the sign comes from the frame (same row order).
+    for idx, value in enumerate(contribution["Contribution"].to_numpy()):
+        if value < 0:
+            point = DataPoint(idx=idx)
+            point.graphicalProperties.solidFill = NEG_COLOR
+            point.graphicalProperties.line.noFill = True
+            series.dPt.append(point)
     ws.add_chart(chart, f"B{anchor_row}")
 
 
-def _write_benchmark_chart(wb, ws, eq_curve: pd.DataFrame, anchor_row: int) -> None:
-    if not _has_benchmark(eq_curve):
+def _write_return_chart(wb, ws, eq_curve: pd.DataFrame, bench_ticker: str, anchor_row: int) -> None:
+    """Cumulative return of the portfolio, and of the benchmark when it could be fetched."""
+    if eq_curve.empty:
         return
 
     eq_ws = wb["Equity_Curve"]
-    num_rows = len(eq_curve)
+    last = len(eq_curve) + 1
     chart = LineChart()
-    chart.title = "Portfolio vs Benchmark (cumulative return)"
+    chart.title = "Cumulative Return"
     chart.style = 10
     chart.width = 32
-    chart.height = 10
-    chart.legend.position = "b"
-    chart.y_axis.numFmt = "0%"
-    chart.x_axis.delete = False
+    chart.height = RETURN_CHART_HEIGHT_CM
+    chart.legend = None  # each line is labelled at its right end (Wilke ch. 13)
+    # A date axis labels every third month instead of all trading days (Wilke ch. 3, 13).
+    chart.x_axis = DateAxis(crossAx=100, majorTimeUnit="months", majorUnit=3, numFmt="mmm yy",
+                            delete=False, axPos="b", tickLblPos="low", majorTickMark="out")
+    # The x axis crosses y at 0, so its line doubles as the 0 % reference (Wilke ch. 3).
+    chart.x_axis.spPr = GraphicalProperties(ln=LineProperties(solidFill="595959"))
+    chart.y_axis.crossAx = 500
     chart.y_axis.delete = False
+    chart.y_axis.numFmt = "0%"
+    chart.y_axis.majorGridlines = ChartLines(spPr=GraphicalProperties(ln=LineProperties(solidFill=GRID_COLOR)))
 
-    # F = Cumulative_Return, K = Benchmark_Cumulative
-    for col in (6, 11):
-        chart.add_data(ChartRef(eq_ws, min_col=col, min_row=1, max_row=num_rows + 1), titles_from_data=True)
-    chart.set_categories(ChartRef(eq_ws, min_col=1, min_row=2, max_row=num_rows + 1))
+    # Benchmark first, so the portfolio is drawn on top; grey context, blue highlight (ch. 4, 23).
+    # K = Benchmark_Cumulative, F = Cumulative_Return.
+    lines = [(11, bench_ticker, CONTEXT_COLOR, 19050)] if _has_benchmark(eq_curve) else []
+    lines.append((6, "Portfolio", PORTFOLIO_COLOR, 28575))
+    flags = dict(showVal=False, showCatName=False, showLegendKey=False, showPercent=False, showBubbleSize=False)
+    for col, name, color, width in lines:
+        s = Series(ChartRef(eq_ws, min_col=col, min_row=2, max_row=last), title=name)
+        s.smooth = False
+        s.marker.symbol = "none"
+        s.graphicalProperties.line.solidFill = color
+        s.graphicalProperties.line.width = width
+        s.dLbls = DataLabelList(dLbl=[DataLabel(idx=last - 2, showSerName=True, dLblPos="r", **flags)],
+                                showSerName=False, **flags)
+        chart.series.append(s)
+    chart.set_categories(ChartRef(eq_ws, min_col=1, min_row=2, max_row=last))
     ws.add_chart(chart, f"B{anchor_row}")
 
 
 def _write_drift_chart(wb, ws, num_rows: int, anchor_row: int) -> None:
-    chart = BarChart()
-    chart.type = "bar"
-    chart.title = "Drift from Target"
-    chart.style = 10
-    chart.width = 18
-    chart.height = max(8, 1 + 0.8 * num_rows)
-    chart.legend = None
-    chart.y_axis.numFmt = "0.0%"
-    chart.x_axis.scaling.orientation = "maxMin"  # first ticker on top, as in the contribution chart
-    chart.x_axis.delete = False
-    chart.x_axis.tickLblPos = "low"
-    chart.y_axis.delete = False
-
     r_ws = wb["Rebalancing"]
-    chart.add_data(ChartRef(r_ws, min_col=4, min_row=1, max_row=num_rows + 1), titles_from_data=True)
-    chart.set_categories(ChartRef(r_ws, min_col=1, min_row=2, max_row=num_rows + 1))
+    chart = _hbar_chart("Drift from Target (+ = overweight)", num_rows)
+    # Grey, not blue/red: drift is a live formula on user-edited targets, so build-time sign colours
+    # would go stale; blue would also read as "positive". Direction and signed label show the sign.
+    # The empty zero section hides "0.0%" for a ticker without a target. D = Drift, A = Ticker.
+    _bar_series(chart, ChartRef(r_ws, min_col=4, min_row=1, max_row=num_rows + 1),
+                ChartRef(r_ws, min_col=1, min_row=2, max_row=num_rows + 1), CONTEXT_COLOR,
+                num_fmt="+0.0%;-0.0%;")
     ws.add_chart(chart, f"B{anchor_row}")
 
 
