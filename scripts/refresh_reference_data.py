@@ -24,6 +24,10 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 DEFAULT_CONFIG = "config/portfolio.yaml"
 REF_HEADERS = ["Ticker", "Name", "Sector", "Industry", "Region", "Currency", "Beta"]
 EXPOSURE_HEADERS = ["Ticker", "Dimension", "Bucket", "Weight"]
+FUNDAMENTAL_HEADERS = [
+    "Ticker", "Quarter_End", "Revenue_Growth", "Deferred_Revenue_Growth", "Gross_Margin",
+    "Operating_Margin_TTM", "EPS_Revision_90d", "Forward_EPS", "Analyst_Target",
+]
 
 # Yahoo/iShares sector names -> GICS names; keys are lower-case without spaces/underscores.
 YF_TO_GICS = {
@@ -115,15 +119,16 @@ def _blank_row(ticker: str) -> dict[str, Any]:
     return {"Ticker": ticker, "Name": "", "Sector": "", "Industry": "", "Region": "", "Currency": "", "Beta": ""}
 
 
-def fetch_reference_yf(ticker: str, symbol: str) -> dict[str, Any]:
+def fetch_reference_yf(ticker: str, symbol: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Reference row plus the raw Yahoo info, which fetch_fundamentals reuses."""
     try:
         info = yf.Ticker(symbol).info
     except Exception as exc:
         print(f"  Warning: yfinance lookup failed for {ticker}: {exc}")
-        return _blank_row(ticker)
+        return _blank_row(ticker), {}
 
     if not isinstance(info, dict) or not info:
-        return _blank_row(ticker)
+        return _blank_row(ticker), {}
 
     row = {
         "Ticker": ticker,
@@ -134,6 +139,63 @@ def fetch_reference_yf(ticker: str, symbol: str) -> dict[str, Any]:
         "Currency": info.get("currency", ""),
         "Beta": info.get("beta") if info.get("beta") is not None else "",
     }
+    return row, info
+
+
+def _year_ago(columns: list[pd.Timestamp], latest: pd.Timestamp) -> pd.Timestamp | None:
+    """The quarter column about one year before `latest`, if Yahoo still has it."""
+    return next((c for c in columns if abs((latest - c).days - 365) <= 20), None)
+
+
+def _ratio(numerator: Any, denominator: Any) -> float | None:
+    if pd.isna(numerator) or pd.isna(denominator) or denominator == 0:
+        return None
+    return float(numerator / denominator)
+
+
+def _growth(new: Any, old: Any) -> float | None:
+    ratio = _ratio(new, old)
+    return None if ratio is None else ratio - 1
+
+
+def compute_fundamentals(income: pd.DataFrame, balance: pd.DataFrame, eps_trend: pd.DataFrame) -> dict[str, Any]:
+    """Exit_Monitor inputs from Yahoo's quarterly statements (columns = quarter ends) and EPS trend.
+    Yahoo keeps about 5 quarters with values, so growth compares the latest quarter with a year ago."""
+    out: dict[str, Any] = {}
+    if "Total Revenue" in income.index:
+        revenue = income.loc["Total Revenue"].dropna().sort_index(ascending=False)
+        if not revenue.empty:
+            latest = revenue.index[0]
+            out["Quarter_End"] = latest.date().isoformat()
+            year_ago = _year_ago(list(revenue.index), latest)
+            if year_ago is not None:
+                out["Revenue_Growth"] = _growth(revenue[latest], revenue[year_ago])
+            if "Gross Profit" in income.index:
+                out["Gross_Margin"] = _ratio(income.at["Gross Profit", latest], revenue[latest])
+            if "Operating Income" in income.index and len(revenue) >= 4:
+                last4 = revenue.index[:4]
+                out["Operating_Margin_TTM"] = _ratio(income.loc["Operating Income", last4].sum(min_count=4),
+                                                     revenue[last4].sum())
+    if "Current Deferred Revenue" in balance.index:
+        deferred = balance.loc["Current Deferred Revenue"].add(
+            balance.loc["Non Current Deferred Revenue"] if "Non Current Deferred Revenue" in balance.index else 0,
+            fill_value=0,
+        ).dropna().sort_index(ascending=False)
+        if not deferred.empty:
+            year_ago = _year_ago(list(deferred.index), deferred.index[0])
+            if year_ago is not None:
+                out["Deferred_Revenue_Growth"] = _growth(deferred.iloc[0], deferred[year_ago])
+    if "+1y" in eps_trend.index:
+        current, before = eps_trend.at["+1y", "current"], eps_trend.at["+1y", "90daysAgo"]
+        out["Forward_EPS"] = None if pd.isna(current) else float(current)
+        out["EPS_Revision_90d"] = _growth(current, before)
+    return out
+
+
+def fetch_fundamentals(ticker: str, symbol: str, info: dict[str, Any]) -> dict[str, Any]:
+    t = yf.Ticker(symbol)
+    row = {"Ticker": ticker, "Analyst_Target": info.get("targetMeanPrice")}
+    row.update(compute_fundamentals(t.quarterly_financials, t.quarterly_balance_sheet, t.eps_trend))
     return row
 
 
@@ -260,12 +322,17 @@ def main() -> None:
     except Exception as exc:
         print(f"  Warning: IBKR unavailable, names will come from yfinance only: {exc}")
 
-    rows, exposure = [], []
+    rows, exposure, fundamentals = [], [], []
     for ticker, (exchange, currency) in hints.items():
         print(f"  {ticker}...")
         override = cfg.instruments.get(ticker, {})
         symbol = override.get("yahoo", ticker)
-        row = fetch_reference_yf(ticker, symbol)
+        row, info = fetch_reference_yf(ticker, symbol)
+        if info.get("quoteType") == "EQUITY":  # single stocks only; ETFs have no exit rules
+            try:
+                fundamentals.append(fetch_fundamentals(ticker, symbol, info))
+            except Exception as exc:
+                print(f"    Warning: fundamentals failed for {ticker}: {exc}")
         if ib.isConnected():
             try:
                 row.update({k: v for k, v in fetch_reference_ibkr(ib, ticker, exchange, currency).items() if v})
@@ -279,8 +346,10 @@ def main() -> None:
 
     write_table(wb, rows, "tbl_ReferenceData", "Reference_Data", REF_HEADERS)
     write_table(wb, exposure, "tbl_ReferenceExposure", "Reference_Exposure", EXPOSURE_HEADERS)
+    write_table(wb, fundamentals, "tbl_Fundamentals", "Fundamentals", FUNDAMENTAL_HEADERS)
     wb.save(workbook_path)
-    print(f"Updated tbl_ReferenceData for {len(hints)} tickers in {workbook_path}")
+    print(f"Updated tbl_ReferenceData for {len(hints)} tickers, tbl_Fundamentals for {len(fundamentals)} stocks"
+          f" in {workbook_path}")
 
 
 if __name__ == "__main__":

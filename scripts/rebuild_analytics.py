@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Rebuild all analytics tables (Daily_Units, Daily_Cash, Positions, Equity_Curve,
-Sector/Geographic/Currency Exposure, Contribution, Rebalancing, Dashboard) from the data-lake sheets."""
+Sector/Geographic/Currency Exposure, Contribution, Rebalancing, Exit_Monitor, Dashboard) from the data-lake sheets."""
 
 from __future__ import annotations
 
@@ -623,6 +623,152 @@ def _write_rebalancing(wb, positions: pd.DataFrame, targets: dict[str, float]) -
     return len(rows)
 
 
+# (Type, Rule, input key, fires when value is ... the limit, number format)
+EXIT_RULES = [
+    ("Thesis wrong", "Revenue growth y/y, latest quarter", "Revenue_Growth", "<", "0.0%"),
+    ("Thesis wrong", "Deferred revenue growth y/y", "Deferred_Revenue_Growth", "<", "0.0%"),
+    ("Thesis wrong", "Gross margin, latest quarter", "Gross_Margin", "<", "0.0%"),
+    ("Thesis wrong", "Operating margin, last 4 quarters", "Operating_Margin_TTM", "<", "0.0%"),
+    ("Thesis wrong", "Next-year EPS estimate, change in 90 days", "EPS_Revision_90d", "<", "+0.0%;-0.0%;0.0%"),
+    ("Played out", "Forward P/E (limit = your fair P/E)", "Forward_PE", ">=", "0.0"),
+    ("Price stop", "Fall from peak since first held buy", "Fall_From_Peak", ">=", "0.0%"),
+]
+FIRES_WHEN = {"<": "below limit", ">=": "at or above limit"}
+
+
+def _read_exit_limits(wb) -> dict[tuple[str, str], float]:
+    """Limits the user typed into Exit_Monitor, by (ticker, rule); blank cells are skipped."""
+    df = _read_table_df(wb, "tbl_ExitMonitor")
+    if df.empty:
+        return {}
+    df["Limit"] = pd.to_numeric(df["Limit"], errors="coerce")
+    df = df.dropna(subset=["Limit"])
+    return {(str(t), str(r)): float(v) for t, r, v in zip(df["Ticker"], df["Rule"], df["Limit"])}
+
+
+def _first_held_buy(trades: pd.DataFrame) -> pd.Series | None:
+    """The oldest buy of one ticker that sells have not used up (first in, first out)."""
+    lots: list[list] = []  # [trade row, shares left]
+    for _, t in trades.sort_values("Date", kind="stable").iterrows():
+        if t["Signed_Shares"] > 0:
+            lots.append([t, t["Signed_Shares"]])
+            continue
+        sold = -t["Signed_Shares"]
+        while lots and sold > 1e-9:
+            used = min(lots[0][1], sold)
+            lots[0][1] -= used
+            sold -= used
+            if lots[0][1] <= 1e-9:
+                lots.pop(0)
+    return lots[0][0] if lots else None
+
+
+def compute_exit_inputs(fundamentals: pd.DataFrame, trades: pd.DataFrame, local_market: pd.DataFrame,
+                        held: list[str]) -> list[dict[str, Any]]:
+    """Rule values per held single stock. Prices stay in the listing currency, like the EPS estimates."""
+    if fundamentals.empty:
+        return []
+    out = []
+    for _, f in fundamentals[fundamentals["Ticker"].astype(str).isin(held)].iterrows():
+        ticker = f["Ticker"]
+        values = {key: (None if pd.isna(f.get(key)) else float(f[key]))
+                  for _, _, key, _, _ in EXIT_RULES if key in f}
+        closes = local_market[local_market["Ticker"] == ticker].set_index("Date")["Close"].dropna().sort_index()
+        last = float(closes.iloc[-1]) if not closes.empty else None
+        eps = None if pd.isna(f.get("Forward_EPS")) else float(f["Forward_EPS"])
+        values["Forward_PE"] = last / eps if last and eps and eps > 0 else None
+        returns = closes.pct_change().dropna().tail(252)
+        volatility = float(returns.std() * math.sqrt(252)) if len(returns) >= 20 else None
+
+        buy = _first_held_buy(trades[trades["Ticker"] == ticker])
+        # A bootstrap row carries a placeholder date, so the peak since buying is unknown.
+        bootstrap = buy is not None and str(buy.get("IB_ExecId", "")).startswith("BOOTSTRAP_")
+        peak, peak_date = None, None
+        if buy is not None and not bootstrap and last:
+            since = closes[closes.index >= buy["Date"]]
+            if not since.empty:
+                peak, peak_date = float(since.max()), since.idxmax()
+                values["Fall_From_Peak"] = 1 - last / peak
+        out.append({
+            "Ticker": ticker, "values": values, "volatility": volatility, "bootstrap": bootstrap,
+            "peak": peak, "peak_date": peak_date, "eps": eps, "quarter_end": f.get("Quarter_End"),
+            "target": None if pd.isna(f.get("Analyst_Target")) else float(f["Analyst_Target"]),
+        })
+    return out
+
+
+def _exit_note(rule_key: str, stock: dict[str, Any], row_idx: int) -> str | None:
+    if rule_key == "Forward_PE":
+        target = f"; analyst target {stock['target']:.2f}" if stock["target"] else ""
+        if not stock["eps"]:
+            return f"No forward EPS estimate{target}"
+        return (f'=IF(F{row_idx}="","Fill in your fair P/E{target}",'
+                f'"Fair price "&TEXT(F{row_idx}*{stock["eps"]},"0.00")&"{target}")')
+    if rule_key == "Fall_From_Peak":
+        if stock["bootstrap"]:
+            return "Purchase date unknown (bootstrap row): import your IBKR trades first"
+        vol = f"; blank limit = annual volatility {stock['volatility']:.1%}" if stock["volatility"] else ""
+        peak = f"Peak {stock['peak']:.2f} on {stock['peak_date']}" if stock["peak"] else "No prices since the buy"
+        return peak + vol
+    if rule_key == "EPS_Revision_90d":
+        return "Yahoo consensus for next fiscal year"
+    return f"Quarter ending {stock['quarter_end']}" if stock["quarter_end"] else None
+
+
+def _write_exit_monitor(wb, stocks: list[dict[str, Any]], limits: dict[tuple[str, str], float]) -> None:
+    """One row per stock and rule. Limits are user input and `_clear_sheet` wipes them, so they are
+    passed in and written back. A rule with a blank limit is off, except the price stop."""
+    ws = wb["Exit_Monitor"]
+    _clear_sheet(ws)
+
+    rows, formats = [], []
+    for stock in stocks:
+        for rule_type, rule, key, op, fmt in EXIT_RULES:
+            r = len(rows) + 2
+            limit = f"F{r}"
+            off = f'F{r}=""'
+            if key == "Fall_From_Peak" and stock["volatility"]:
+                limit, off = f'IF(F{r}="",{stock["volatility"]:.4f},F{r})', "FALSE"
+            rows.append([
+                stock["Ticker"], rule_type, rule, stock["values"].get(key), FIRES_WHEN[op],
+                limits.get((stock["Ticker"], rule)),
+                f'=IF(OR(D{r}="",{off}),"",IF(D{r}{op}{limit},"YES","no"))',
+                _exit_note(key, stock, r),
+            ])
+            formats.append(fmt)
+
+    _write_table(ws, "tbl_ExitMonitor", ["Ticker", "Type", "Rule", "Value", "Fires_When", "Limit", "Fires", "Note"],
+                 rows)
+    ws["J1"] = "Yellow Limit cells are yours: fill one to switch a rule on. Limits survive rebuilds."
+    ws["J2"] = "Action: price stop or 2+ thesis-wrong rules = sell all; played out = trim 1/2; 1 thesis-wrong = trim 1/3"
+    if not rows:
+        return
+
+    last = len(rows) + 1
+    for row_idx, fmt in enumerate(formats, start=2):
+        ws.cell(row=row_idx, column=4).number_format = fmt
+        ws.cell(row=row_idx, column=6).number_format = fmt
+        ws.cell(row=row_idx, column=6).fill = INPUT_FILL
+    ws.conditional_formatting.add(f"G2:G{last}", FormulaRule(formula=['G2="YES"'], fill=RED_FILL, font=RED_FONT))
+
+    # Suggested action per stock below the table, outside it, like the Contribution total.
+    for i, stock in enumerate(stocks):
+        row_idx = last + 2 + i
+
+        def fired(rule_type: str) -> str:
+            return f'COUNTIFS($A$2:$A${last},"{stock["Ticker"]}",$B$2:$B${last},"{rule_type}",$G$2:$G${last},"YES")'
+
+        ws.cell(row=row_idx, column=1, value=stock["Ticker"]).font = KPI_LABEL_FONT
+        ws.cell(row=row_idx, column=2, value="Suggested action").font = KPI_LABEL_FONT
+        action = ws.cell(row=row_idx, column=3, value=(
+            f'=IF(OR({fired("Price stop")}>0,{fired("Thesis wrong")}>=2),"Sell all",'
+            f'IF({fired("Played out")}>0,"Trim 1/2",IF({fired("Thesis wrong")}=1,"Trim 1/3","Hold")))'))
+        action.font = KPI_LABEL_FONT
+    actions = f"C{last + 2}:C{last + 1 + len(stocks)}"
+    ws.conditional_formatting.add(actions, FormulaRule(formula=[f'C{last + 2}<>"Hold"'], fill=RED_FILL, font=RED_FONT))
+    ws.conditional_formatting.add(actions, FormulaRule(formula=[f'C{last + 2}="Hold"'], fill=GREEN_FILL, font=GREEN_FONT))
+
+
 def compute_total_commissions(trades: pd.DataFrame, eq_curve: pd.DataFrame) -> float:
     """Commissions that move the NAV: same trades as Net_Trades in compute_contribution."""
     if eq_curve.empty or trades.empty:
@@ -986,9 +1132,12 @@ def main() -> None:
     raw_reference = _read_table_df(wb, "tbl_ReferenceData")
     exposure = _read_table_df(wb, "tbl_ReferenceExposure")
     targets = _read_targets(wb)  # read before the sheet is rebuilt
+    exit_limits = _read_exit_limits(wb)  # likewise
+    fundamentals = _read_table_df(wb, "tbl_Fundamentals")
 
     trades = _prepare_trades(raw_trades)
     market = _prepare_market(raw_market)
+    local_market = market.copy()  # listing currency, to compare with EPS estimates
     base = str(_read_setting(wb, "Base Currency", "USD")).upper()
     convert_to_base(trades, market, base)
     reference = _prepare_reference(raw_reference)
@@ -1024,6 +1173,10 @@ def main() -> None:
     if "Rebalancing" not in wb.sheetnames:
         wb.create_sheet("Rebalancing", wb.sheetnames.index("Currency_Exposure") + 1)
     rebalancing_rows = _write_rebalancing(wb, positions, targets)
+    if "Exit_Monitor" not in wb.sheetnames:
+        wb.create_sheet("Exit_Monitor", wb.sheetnames.index("Rebalancing") + 1)
+    held = positions["Ticker"].tolist() if not positions.empty else []
+    _write_exit_monitor(wb, compute_exit_inputs(fundamentals, trades, local_market, held), exit_limits)
     drift_rows = rebalancing_rows if targets else 0  # no chart without a target
     _write_dashboard(wb, eq_curve, positions, market, contribution, commissions, bench_ticker, drift_rows)
 
