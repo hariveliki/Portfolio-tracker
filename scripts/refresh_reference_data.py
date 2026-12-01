@@ -318,7 +318,7 @@ def main() -> None:
     print(f"Fetching reference data for {len(hints)} tickers...")
     ib = IB()
     try:
-        ib.connect(cfg.ib_host, cfg.ib_port, clientId=cfg.ib_client_id)
+        ib.connect(cfg.ib_host, cfg.ib_port, clientId=cfg.ib_client_id, readonly=True)
     except Exception as exc:
         print(f"  Warning: IBKR unavailable, names will come from yfinance only: {exc}")
 

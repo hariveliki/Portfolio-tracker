@@ -40,6 +40,7 @@ class RefreshConfig:
     yfinance_enabled: bool
     yfinance_default: bool
     yfinance_per_ticker: dict[str, bool]
+    yahoo_symbols: dict[str, str]  # IBKR ticker -> Yahoo symbol, from `instruments`
 
 
 @dataclass
@@ -79,6 +80,8 @@ def parse_args() -> RefreshConfig:
         yfinance_enabled=bool(fallback_cfg.get("enabled", True)),
         yfinance_default=bool(fallback_cfg.get("default", True)),
         yfinance_per_ticker={k.upper(): bool(v) for k, v in fallback_cfg.get("tickers", {}).items()},
+        yahoo_symbols={k.upper(): str(v["yahoo"]) for k, v in (raw_cfg.get("instruments") or {}).items()
+                       if isinstance(v, dict) and v.get("yahoo")},
     )
 
 
@@ -201,11 +204,11 @@ def fetch_ib_series(ib: IB, ticker: str, start_date: date, hint: ContractHint | 
     return pd.DataFrame()
 
 
-def fetch_yf_series(ticker: str, start_date: date) -> pd.DataFrame:
+def fetch_yf_series(ticker: str, start_date: date, yahoo_symbol: str | None = None) -> pd.DataFrame:
     import yfinance as yf
 
     hist = yf.download(
-        ticker,
+        yahoo_symbol or ticker,
         start=start_date.isoformat(),
         end=date.today().isoformat(),
         progress=False,
@@ -294,7 +297,7 @@ def main() -> None:
         return
 
     ib = IB()
-    ib.connect(cfg.ib_host, cfg.ib_port, clientId=cfg.ib_client_id)
+    ib.connect(cfg.ib_host, cfg.ib_port, clientId=cfg.ib_client_id, readonly=True)
 
     all_data: list[pd.DataFrame] = []
     for ticker in tickers:
@@ -305,8 +308,9 @@ def main() -> None:
             print(f"IB fetch failed for {ticker}: {exc}")
 
         if series.empty and should_use_yf(cfg, ticker):
-            print(f"Using yfinance fallback for {ticker}")
-            series = fetch_yf_series(ticker, start_date)
+            yahoo_symbol = cfg.yahoo_symbols.get(ticker.upper())
+            print(f"Using yfinance fallback for {ticker} ({yahoo_symbol or ticker})")
+            series = fetch_yf_series(ticker, start_date, yahoo_symbol)
 
         if series.empty:
             print(f"No market data fetched for {ticker}")

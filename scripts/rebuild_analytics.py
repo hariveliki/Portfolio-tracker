@@ -1117,6 +1117,20 @@ def _write_drift_chart(wb, ws, num_rows: int, anchor_row: int) -> None:
     ws.add_chart(chart, f"B{anchor_row}")
 
 
+# Sheets the readable sheets are calculated from; hidden so readers see only results.
+HELPER_SHEETS = ["Trade_Log", "Market_Data", "Daily_Units", "Daily_Cash", "Equity_Curve",
+                 "Reference_Data", "Reference_Exposure", "Fundamentals"]
+
+
+def _hide_helper_sheets(wb) -> None:
+    for ws in wb.worksheets:
+        if ws.title in HELPER_SHEETS:
+            ws.sheet_state = "hidden"
+        ws.sheet_view.tabSelected = False
+    wb.active = wb["Dashboard"]  # Excel needs the active sheet to be visible
+    wb.active.sheet_view.tabSelected = True
+
+
 def main() -> None:
     args = parse_args()
     workbook_path = Path(args.workbook)
@@ -1179,6 +1193,7 @@ def main() -> None:
     _write_exit_monitor(wb, compute_exit_inputs(fundamentals, trades, local_market, held), exit_limits)
     drift_rows = rebalancing_rows if targets else 0  # no chart without a target
     _write_dashboard(wb, eq_curve, positions, market, contribution, commissions, bench_ticker, drift_rows)
+    _hide_helper_sheets(wb)
 
     wb.save(workbook_path)
     n_dates = len(trading_dates)
